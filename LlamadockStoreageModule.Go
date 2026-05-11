@@ -2,90 +2,112 @@ package storage
 
 import (
 	"database/sql"
-	"embed"
+	_ "github.com/mattn/go-sqlite3"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
-//
-// EMBEDDED MIGRATIONS
-//
+const CurrentSchemaVersion = 1
 
-//go:embed migrations/*.sql
-var migrationFS embed.FS
-
-//
-// STORAGE
-//
-
-type Storage struct {
+type Store struct {
 	db *sql.DB
 	mu sync.RWMutex
 }
 
-type Config struct {
-	Path string
+type Setting struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
-func DefaultConfig() Config {
+type RuntimeHistory struct {
+	ID          int64      `json:"id"`
+	RuntimeID   string     `json:"runtime_id"`
+	ModelName   string     `json:"model_name"`
+	ProfileName string     `json:"profile_name"`
+	StartedAt   time.Time  `json:"started_at"`
+	StoppedAt   *time.Time `json:"stopped_at,omitempty"`
+	ExitCode    *int       `json:"exit_code,omitempty"`
+}
+
+func OpenDefault() (*Store, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return Config{
-			Path: "./data/llamadock.db",
-		}
-	}
-
-	return Config{
-		Path: filepath.Join(
-			home,
-			".local",
-			"share",
-			"llamadock",
-			"llamadock.db",
-		),
-	}
-}
-
-func New(cfg Config) (*Storage, error) {
-	if err := ensureDirectories(cfg.Path); err != nil {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite3", cfg.Path)
+	base := filepath.Join(home, ".llamadock")
+
+	err = os.MkdirAll(base, 0755)
 	if err != nil {
 		return nil, err
 	}
 
-	db.SetMaxOpenConns(1)
-	db.SetConnMaxLifetime(time.Hour)
+	dbPath := filepath.Join(base, "llamadock.db")
 
-	storage := &Storage{
+	return Open(dbPath)
+}
+
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return nil, err
+	}
+
+	store := &Store{
 		db: db,
 	}
 
-	if err := storage.configure(); err != nil {
+	if err := store.bootstrap(); err != nil {
 		return nil, err
 	}
 
-	if err := storage.migrate(); err != nil {
-		return nil, err
-	}
-
-	return storage, nil
+	return store, nil
 }
 
-func (s *Storage) configure() error {
+func (s *Store) bootstrap() error {
+	if err := s.enablePragmas(); err != nil {
+		return err
+	}
+
+	if err := s.createMetaTable(); err != nil {
+		return err
+	}
+
+	version, err := s.schemaVersion()
+	if err != nil {
+		return err
+	}
+
+	if version == 0 {
+		if err := s.initialMigration(); err != nil {
+			return err
+		}
+
+		if err := s.setSchemaVersion(CurrentSchemaVersion); err != nil {
+			return err
+		}
+	}
+
+	if version < CurrentSchemaVersion {
+		if err := s.runMigrations(version); err != nil {
+			return err
+		}
+	}
+
+	return s.seedDefaults()
+}
+
+func (s *Store) enablePragmas() error {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 		"PRAGMA temp_store=MEMORY;",
-		"PRAGMA cache_size=-20000;",
+		"PRAGMA busy_timeout=5000;",
 	}
 
 	for _, pragma := range pragmas {
@@ -97,234 +119,306 @@ func (s *Storage) configure() error {
 	return nil
 }
 
-func (s *Storage) migrate() error {
-	schemas := []string{
-		"migrations/001_models.sql",
-		"migrations/002_profiles.sql",
-		"migrations/003_runtime_history.sql",
-		"migrations/004_settings.sql",
+func (s *Store) createMetaTable() error {
+	query := `
+	CREATE TABLE IF NOT EXISTS schema_meta (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+	`
+
+	_, err := s.db.Exec(query)
+
+	return err
+}
+
+func (s *Store) schemaVersion() (int, error) {
+	query := `
+	SELECT value
+	FROM schema_meta
+	WHERE key = 'schema_version'
+	`
+
+	var value string
+
+	err := s.db.QueryRow(query).Scan(&value)
+	if err == sql.ErrNoRows {
+		return 0, nil
 	}
 
-	for _, file := range schemas {
-		data, err := migrationFS.ReadFile(file)
-		if err != nil {
+	if err != nil {
+		return 0, err
+	}
+
+	var version int
+
+	_, err = fmt.Sscanf(value, "%d", &version)
+
+	return version, err
+}
+
+func (s *Store) setSchemaVersion(version int) error {
+	query := `
+	INSERT OR REPLACE INTO schema_meta (key, value)
+	VALUES ('schema_version', ?)
+	`
+
+	_, err := s.db.Exec(query, fmt.Sprintf("%d", version))
+
+	return err
+}
+
+func (s *Store) initialMigration() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+
+	defer tx.Rollback()
+
+	queries := []string{
+
+		`
+		CREATE TABLE IF NOT EXISTS models (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			path TEXT UNIQUE NOT NULL,
+
+			family TEXT,
+			quantization TEXT,
+			parameters TEXT,
+			architecture TEXT,
+
+			size_bytes INTEGER,
+
+			discovered_at DATETIME
+		);
+		`,
+
+		`
+		CREATE TABLE IF NOT EXISTS profiles (
+			name TEXT PRIMARY KEY,
+			json TEXT NOT NULL,
+			updated_at DATETIME
+		);
+		`,
+
+		`
+		CREATE TABLE IF NOT EXISTS runtime_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+			runtime_id TEXT,
+			model_name TEXT,
+			profile_name TEXT,
+
+			started_at DATETIME,
+			stopped_at DATETIME,
+
+			exit_code INTEGER
+		);
+		`,
+
+		`
+		CREATE TABLE IF NOT EXISTS settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+		`,
+	}
+
+	for _, q := range queries {
+		if _, err := tx.Exec(q); err != nil {
 			return err
 		}
+	}
 
-		if _, err := s.db.Exec(string(data)); err != nil {
+	return tx.Commit()
+}
+
+func (s *Store) runMigrations(current int) error {
+
+	for version := current + 1; version <= CurrentSchemaVersion; version++ {
+
+		switch version {
+
+		case 1:
+			// already handled by initial migration
+
+		default:
 			return fmt.Errorf(
-				"migration failed [%s]: %w",
-				file,
-				err,
+				"unknown schema version: %d",
+				version,
 			)
+		}
+
+		if err := s.setSchemaVersion(version); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-func (s *Storage) DB() *sql.DB {
-	return s.db
+func (s *Store) seedDefaults() error {
+
+	defaults := map[string]string{
+		"scan_paths":      "[\"~/Downloads\",\"~/models\"]",
+		"server_host":     "0.0.0.0",
+		"default_port":    "8080",
+		"telemetry":       "true",
+		"auto_discovery":  "true",
+		"theme":           "dark",
+	}
+
+	for key, value := range defaults {
+
+		exists, err := s.settingExists(key)
+		if err != nil {
+			return err
+		}
+
+		if exists {
+			continue
+		}
+
+		if err := s.SetSetting(key, value); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
-func (s *Storage) Close() error {
-	return s.db.Close()
-}
-
-//
-// MODELS
-//
-
-type ModelRecord struct {
-	ID           string
-	Name         string
-	Path         string
-	Family       string
-	Quantization string
-	Parameters   string
-	Architecture string
-	SizeBytes    int64
-	DiscoveredAt time.Time
-}
-
-func (s *Storage) SaveModel(model ModelRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+func (s *Store) settingExists(key string) (bool, error) {
 	query := `
-	INSERT INTO models (
-		id,
-		name,
-		path,
-		family,
-		quantization,
-		parameters,
-		architecture,
-		size_bytes,
-		discovered_at
-	)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT(path) DO UPDATE SET
-		name=excluded.name,
-		family=excluded.family,
-		quantization=excluded.quantization,
-		parameters=excluded.parameters,
-		architecture=excluded.architecture,
-		size_bytes=excluded.size_bytes;
+	SELECT COUNT(*)
+	FROM settings
+	WHERE key = ?
 	`
 
-	_, err := s.db.Exec(
-		query,
-		model.ID,
-		model.Name,
-		model.Path,
-		model.Family,
-		model.Quantization,
-		model.Parameters,
-		model.Architecture,
-		model.SizeBytes,
-		model.DiscoveredAt,
-	)
+	var count int
+
+	err := s.db.QueryRow(query, key).Scan(&count)
+
+	return count > 0, err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	query := `
+	INSERT OR REPLACE INTO settings (key, value)
+	VALUES (?, ?)
+	`
+
+	_, err := s.db.Exec(query, key, value)
 
 	return err
 }
 
-func (s *Storage) ListModels() ([]ModelRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT
-			id,
-			name,
-			path,
-			family,
-			quantization,
-			parameters,
-			architecture,
-			size_bytes,
-			discovered_at
-		FROM models
-		ORDER BY discovered_at DESC
-	`)
+func (s *Store) GetSetting(key string) (string, error) {
+	query := `
+	SELECT value
+	FROM settings
+	WHERE key = ?
+	`
+
+	var value string
+
+	err := s.db.QueryRow(query, key).Scan(&value)
+
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+
+	return value, err
+}
+
+func (s *Store) SaveProfile(name string, profile interface{}) error {
+
+	data, err := json.MarshalIndent(profile, "", "  ")
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	defer rows.Close()
-
-	var models []ModelRecord
-
-	for rows.Next() {
-		var m ModelRecord
-
-		err := rows.Scan(
-			&m.ID,
-			&m.Name,
-			&m.Path,
-			&m.Family,
-			&m.Quantization,
-			&m.Parameters,
-			&m.Architecture,
-			&m.SizeBytes,
-			&m.DiscoveredAt,
-		)
-
-		if err != nil {
-			return nil, err
-		}
-
-		models = append(models, m)
-	}
-
-	return models, nil
-}
-
-//
-// PROFILES
-//
-
-type ProfileRecord struct {
-	Name      string
-	JSON      string
-	UpdatedAt time.Time
-}
-
-func (s *Storage) SaveProfile(profile ProfileRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	query := `
-	INSERT INTO profiles (
+	INSERT OR REPLACE INTO profiles (
 		name,
 		json,
 		updated_at
 	)
 	VALUES (?, ?, ?)
-	ON CONFLICT(name) DO UPDATE SET
-		json=excluded.json,
-		updated_at=excluded.updated_at;
 	`
 
-	_, err := s.db.Exec(
+	_, err = s.db.Exec(
 		query,
-		profile.Name,
-		profile.JSON,
-		profile.UpdatedAt,
+		name,
+		string(data),
+		time.Now(),
 	)
 
 	return err
 }
 
-func (s *Storage) ListProfiles() ([]ProfileRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT
-			name,
-			json,
-			updated_at
-		FROM profiles
-		ORDER BY updated_at DESC
-	`)
+func (s *Store) LoadProfile(name string, target interface{}) error {
+
+	query := `
+	SELECT json
+	FROM profiles
+	WHERE name = ?
+	`
+
+	var data string
+
+	err := s.db.QueryRow(query, name).Scan(&data)
+	if err != nil {
+		return err
+	}
+
+	return json.Unmarshal([]byte(data), target)
+}
+
+func (s *Store) DeleteProfile(name string) error {
+	query := `
+	DELETE FROM profiles
+	WHERE name = ?
+	`
+
+	_, err := s.db.Exec(query, name)
+
+	return err
+}
+
+func (s *Store) ListProfiles() ([]string, error) {
+
+	query := `
+	SELECT name
+	FROM profiles
+	ORDER BY name ASC
+	`
+
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
 	}
 
 	defer rows.Close()
 
-	var profiles []ProfileRecord
+	result := []string{}
 
 	for rows.Next() {
-		var p ProfileRecord
 
-		err := rows.Scan(
-			&p.Name,
-			&p.JSON,
-			&p.UpdatedAt,
-		)
+		var name string
 
-		if err != nil {
+		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
 
-		profiles = append(profiles, p)
+		result = append(result, name)
 	}
 
-	return profiles, nil
+	return result, nil
 }
 
-//
-// RUNTIME HISTORY
-//
-
-type RuntimeRecord struct {
-	RuntimeID  string
-	ModelName  string
-	Profile    string
-	StartedAt  time.Time
-	StoppedAt  time.Time
-	ExitCode   int
-}
-
-func (s *Storage) SaveRuntime(record RuntimeRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) AddRuntimeHistory(entry RuntimeHistory) error {
 
 	query := `
 	INSERT INTO runtime_history (
@@ -340,74 +434,17 @@ func (s *Storage) SaveRuntime(record RuntimeRecord) error {
 
 	_, err := s.db.Exec(
 		query,
-		record.RuntimeID,
-		record.ModelName,
-		record.Profile,
-		record.StartedAt,
-		record.StoppedAt,
-		record.ExitCode,
+		entry.RuntimeID,
+		entry.ModelName,
+		entry.ProfileName,
+		entry.StartedAt,
+		entry.StoppedAt,
+		entry.ExitCode,
 	)
 
 	return err
 }
 
-//
-// SETTINGS
-//
-
-func (s *Storage) SetSetting(key string, value string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	query := `
-	INSERT INTO settings (
-		key,
-		value
-	)
-	VALUES (?, ?)
-	ON CONFLICT(key) DO UPDATE SET
-		value=excluded.value;
-	`
-
-	_, err := s.db.Exec(
-		query,
-		key,
-		value,
-	)
-
-	return err
-}
-
-func (s *Storage) GetSetting(key string) (string, error) {
-	row := s.db.QueryRow(`
-		SELECT value
-		FROM settings
-		WHERE key = ?
-	`, key)
-
-	var value string
-
-	if err := row.Scan(&value); err != nil {
-		return "", err
-	}
-
-	return value, nil
-}
-
-//
-// SETUP HELPERS
-//
-
-func ensureDirectories(dbPath string) error {
-	dir := filepath.Dir(dbPath)
-
-	return os.MkdirAll(dir, 0755)
-}
-
-//
-// HEALTH
-//
-
-func (s *Storage) Ping() error {
-	return s.db.Ping()
+func (s *Store) Close() error {
+	return s.db.Close()
 }
